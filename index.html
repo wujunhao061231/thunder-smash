@@ -874,17 +874,24 @@ function rig(p){
   const scaleX=p.scaleX||1,scaleY=p.scaleY||1;
   const side=p.side?1:0,T=p.phase||0,dir=p.dir||1,vel=(p.vx||0)*dir;
   const win=p.pose==='win',lose=p.pose==='lose',serve=p.pose==='serve';
-  const air=p.grounded===false||p.pose==='jump',fall=C(((p.vy||0)+695)/1390);
-  const lift=air?min(pulse(fall,-.025,.19,.79,1.02),ease(p.altitude??51,0,51)):0;
-  const dip=air?0:pulse(.18-(p.land||0),-.035,.04,.042,.18);
+  const s=p.swing>=0&&p.swing<=1&&!win&&!lose?p.swing:-1;
+  const airborne=p.grounded===false||p.pose==='jump';
+  // A small split jump belongs to the empty stroke, not to the physics.
+  // Keep the foot position and reach unchanged for the next incoming shot.
+  const emptyPower=p.free&&p.kind==='smash'&&!airborne&&!p.holding;
+  const u=emptyPower?C((s-.168)/.506):0;
+  const hop=4*u*(1-u),air=airborne||hop>0;
+  const fall=airborne?C(((p.vy||0)+695)/1390):u;
+  const lift=airborne?min(pulse(fall,-.025,.19,.79,1.02),ease(p.altitude??51,0,51)):hop;
+  const dip=air?0:max(pulse(.18-(p.land||0),-.035,.04,.042,.18),
+    emptyPower?.49*pulse(s,0,.091,.1,.168)+.71*pulse(s,.674,.746,.78,1):0);
   const dash=p.dash>0?1:0;
   const run=air||win||lose||serve?0:C(abs(vel)/220);
   const step=T*16.2*(vel<0?-1:1),stride=sin(step),breath=sin(T*4)*1.4;
-  const s=p.swing>=0&&p.swing<=1&&!win&&!lose?p.swing:-1;
-  const swinging=s>=0,heavy=['perfect','smash','ultimate'].includes(p.kind)||air&&swinging;
-  const drop=air?(p.altitude||0)*.246/scaleY:0;
-  const ty=C(p.hitY??-139,-194,-15)/scaleY-drop,tx=C(p.hitX??55,-28,126)/scaleX;
-  const under=ty>=-89||p.kind==='serve';
+  const swinging=s>=0,heavy=['perfect','smash','ultimate','drive'].includes(p.kind)||air&&swinging&&!p.free;
+  const drop=airborne?(p.altitude||0)*.246/scaleY:-hop*35;
+  const ty=C(p.hitY??-139,-194,-15)/scaleY-(airborne?drop:0),tx=C(p.hitX??55,-28,126)/scaleX;
+  const under=p.free?p.kind==='clear':p.kind==='serve'||(ty>=-89&&p.kind!=='drive');
   const prep=pulse(s,-.01,.145,.208,.345),snap=pulse(s,.19,.35,.375,.64);
   const follow=pulse(s,.325,.505,.57,.93),active=pulse(s,0,.14,.71,1);
   const low=C((ty+86)/66)*snap,reach=C((tx-68)/40)*snap;
@@ -981,7 +988,7 @@ function rig(p){
   const runCycle=stride*run;
   let hand=add(shoulder,[39+4*runCycle,17-5*runCycle]);
   let angle=-1.012+.041*breath+.105*runCycle,shaft=45;
-  if(serve){hand=add(shoulder,[21,39]);angle=.48;shaft=41}
+  if(serve||p.holding&&p.free){hand=add(shoulder,[21,39]);angle=.48;shaft=41}
   if(air){hand=mix(hand,add(shoulder,[41,-10]),lift);angle=L(angle,-1.34,lift)}
   if(win){hand=add(shoulder,[42,-25]);angle=-.95}
   if(lose){hand=add(shoulder,[10,47]);angle=1.18;shaft=40}
@@ -1006,7 +1013,11 @@ function rig(p){
     if(!under&&impact>1.98)impact-=2*PI;
     const impactLength=hypot(dx-wx,dy-wy);
     const old=[hand[0]-shoulder[0],hand[1]-shoulder[1],angle,shaft];
-    const k=motion(s,under?
+    const k=motion(s,p.free&&under?
+      [[0,...old],[.077,20,27,-.13,42],[.154,-6,28,1.76,43],[.211,-10,27,2.16,44],
+       [.272,10,34,1.48,44],[.35,wx,wy,impact,impactLength],[.438,45,-1,-.64,44],
+       [.535,39,-18,-1.31,43],[.67,25,-14,-1.82,42],[.832,35,5,-1.29,43],[1,...old]]:
+      under?
       [[0,...old],[.1,-7,37,1.65,41],[.19,-12,43,1.86,42],[.264,8,44,1.41,42],
        [.35,wx,wy,impact,impactLength],[.449,42,7,-.63,44],[.56,39,-20,-1.27,43],
        [.72,23,-17,-1.73,42],[.84,37,3,-1.34,43],[1,...old]]:
@@ -1020,6 +1031,7 @@ function rig(p){
       [.7,-33,24],[1,off[0]-back[0],off[1]-back[1]]]);
     off=add(back,free);
   }
+  if(p.holding&&p.free)off=[46/scaleX,(-81+breath)/scaleY];
   const rim=add(hand,polar(angle,shaft));
   let elbow=hinge(shoulder,hand,26.7,1,.875-(heavy&&!under?.62*snap:0));
   // During the backswing the flexed elbow comes towards the camera, then
@@ -1033,7 +1045,7 @@ function rig(p){
   const backElbow=hinge(back,off,26.3,bend,.79);
 
   return {side,T,s,drop,twist,pt,lookX,lookY,dash,heavy,under,air,lift,run,vel,lean,pelvis,head,gaze,shoulder,back,neck,hand,off,elbow,backElbow,
-    rim,angle,shaft,prep,snap,follow,win,lose,serve,front,rear,low,dip,fall};
+    rim,angle,shaft,prep,snap,follow,win,lose,serve:serve||p.holding&&p.free,front,rear,low,dip,fall};
 }
 window.racketHead=p=>{
   const {rim,drop}=rig(p);
@@ -2146,13 +2158,54 @@ function dash(p,dir,distance=126){
  p.dash=clamp(distance/945,.03,.135);p.dashDir=dir||1;p.cd=1.6;
  sound('dash');dust(p.x,p.y,-p.dashDir*132,15);
 }
+// A button press starts a visible stroke even when there is no playable bird.
+// This only controls the pose. tryHuman still owns range, timing and scoring.
+function startSwing(p,kind,wait=0){
+ const smash=kind==='smash';
+ p.free=true;p.queued=null;p.coil=wait;p.kind=kind;p.swing=.023;
+ p.duration=smash?.465:.346;
+ p.hitX=smash?55:76;p.hitY=smash?(p.grounded?-179:-151):-79;
+ pose(p);
+ if(duel&&!p.side&&state!=='point')sendNet('swing',{pt:score[0]+score[1],n:rally,k:kind,wait})
+}
+function chainPhase(p){return p.free&&p.kind==='smash'?.67:.55}
+function requestSwing(kind){
+ const p=players[0];
+ // The first stroke must pass the contact phase even during rapid taps.
+ // Repeated taps share one follow-up slot, switching strokes is immediate.
+ if(p.free&&p.kind===kind&&p.swing<chainPhase(p)){
+   p.queued=kind;return
+ }
+ let wait=kind==='smash'&&hint?.aligned&&hint.until<=.61&&p.grounded?
+   clamp(hint.until-.30,0,.31):0;
+ // Bring a slightly early return through the approaching shuttle only once.
+ if(kind==='clear'&&p.grounded&&bird?.side===1&&!bird.stopped){
+   const until=bird.volley-bird.t;
+   if(until>.1&&until<=.32){
+     const gap=sample(bird,bird.volley).x-p.x;
+     if(gap>=-34&&gap<=124)wait=until-.068
+   }
+ }
+ startSwing(p,kind,wait)
+}
+function endFreeSwing(p){
+ p.free=false;p.coil=0;p.queued=null
+}
 // Let the racket stay extended through impact without stopping the simulation.
 function progressPose(p,dt){
  p.land=Math.max(0,p.land-dt);
  if(p.swing<0)return;
- const contact=p.swing>=.35&&p.swing<.385;
- p.swing+=dt/p.duration*(contact?.52:1);
- if(p.swing>=1)p.swing=-1;
+ const before=p.swing,contact=!p.free&&before>=.35&&before<.385;
+ p.swing+=dt/p.duration*(contact?.52:p.queued?1.76:1);
+ if(p.free){
+   if(p.coil>0){
+     p.swing=Math.min(.152,p.swing);
+     p.coil=Math.max(0,p.coil-dt)
+   }
+   if(before<.22&&p.swing>=.22)sound('swing',(p.kind==='smash'?.79:.55)*(p.side?.54:1));
+ }
+ if(p.queued&&p.swing>=chainPhase(p)){startSwing(p,p.queued);return}
+ if(p.swing>=1){p.swing=-1;endFreeSwing(p)}
 }
 function stepBody(p,dt,motion,speed){
  p.cd=Math.max(0,p.cd-dt);p.spark=Math.max(0,p.spark-dt);
@@ -2174,6 +2227,7 @@ function stepBody(p,dt,motion,speed){
 }
 function pose(p){
  const ready=(state==='title'||state==='serve')&&server===p.side;
+ p.holding=ready;
  p.pose=p.swing>=0?'hit':!p.grounded?'jump':abs(p.vx)>20?'run':state==='finish'||(state==='point'&&elapsed>.16)?(p.side===winSide?'win':'lose'):ready?'serve':'idle';
  p.phase=time+p.side*.725;
  p.altitude=Math.max(0,floor-p.y);
@@ -2188,6 +2242,7 @@ function pose(p){
  p.scaleX=wide**-.57;p.scaleY=wide**.186;
 }
 function stroke(p,y,dur=.32,x=p.x+56*p.dir,kind='clear'){
+ endFreeSwing(p);
  p.kind=kind;p.swing=.35;p.duration=dur;p.hitX=clamp((x-p.x)*p.dir,-28,110);p.hitY=clamp(y-p.y,-181,-17);pose(p);
 }
 function sample(b,t){
@@ -2326,8 +2381,12 @@ function tryHuman(){
    const h=t*t*(3-2*t);
    p.x=clamp(mix(a.x0,a.goal,h)+a.vx*t*(1-t)**2,53,442);
    p.vx=((a.goal-a.x0)*6*t*(1-t)+a.vx*(1-t)*(1-3*t))/(a.contact-a.start);
-   p.kind=a.kind;p.hitY=-153;p.hitX=55;p.swing=.12*t+.23*t**4;
-   if(b.t>=a.contact)humanHit(a.kind);
+   p.kind=a.kind;p.hitY=-153;p.hitX=55;
+   p.swing=a.pre+(.35-a.pre)*(.343*t+.657*t**4);
+   if(b.t>=a.contact){
+     humanHit(a.kind);
+     if(a.follow)p.queued=a.follow
+   }
    return;
  }
  planOpportunity();
@@ -2341,15 +2400,17 @@ function tryHuman(){
  if(strong&&hint&&hint.until<=.319&&hint.until>.066&&hint.aligned&&p.grounded&&b.x<net+62){
    const kind=act==='ultimate'?act:pressed?.perfect?'perfect':'smash';
    const contact=Math.max(b.high,b.t+.18);
+   const pre=p.free&&p.kind==='smash'&&p.swing<.26?p.swing:0;
+   endFreeSwing(p);
    jump(p,launchVelocity(b,contact-b.t));p.dash=0;
-   powerPlan={start:b.t,contact,kind,goal:clamp(sample(b,contact).x-55,53,442),x0:p.x,vx:clamp(p.vx,-325,325)*(contact-b.t)};
-   p.kind=kind;p.swing=0;p.hitY=-153;p.hitX=55;
+   powerPlan={start:b.t,contact,kind,pre,goal:clamp(sample(b,contact).x-55,53,442),x0:p.x,vx:clamp(p.vx,-325,325)*(contact-b.t)};
+   p.kind=kind;p.swing=pre;p.hitY=-153;p.hitX=55;
    sound('windup',.75);hint=null;return;
  }
  if(b.x>net-8)return;
  const extra=act==='ultimate'?43:p.dash>0?30:0;
  if(!possible(p,b,extra)){
-   if(!strong&&p.grounded&&b.volley>b.t&&b.volley-b.t<.14&&b.x>p.x-10){
+   if(!p.free&&!strong&&p.grounded&&b.volley>b.t&&b.volley-b.t<.14&&b.x>p.x-10){
      const t=1-(b.volley-b.t)/.14;
      p.hitY=-145;p.hitX=clamp(sample(b,b.volley).x-p.x,14,97);
      p.kind=act;p.duration=.39;p.swing=.33*t;
@@ -2486,8 +2547,18 @@ function press(code){
    if(['Enter','KeyR','Space'].includes(code)){anotherMatch();sound('click')}
    if(code==='KeyQ'){exitRoom();sound('click')}return;
  }
- if(state==='point'){if(!duel&&code==='Enter'&&elapsed>.46)nextPoint();return}
- if(state==='serve'&&!server){if(code==='KeyJ'||code==='Enter')serve();return}
+ const kind={KeyJ:'clear',KeyK:'smash',KeyL:'drop',Space:'ultimate'}[code];
+ const manual=kind==='clear'||kind==='smash';
+ if(state==='point'){
+   if(!duel&&code==='Enter'&&elapsed>.46)nextPoint();
+   else if(manual)requestSwing(kind);
+   return
+ }
+ if(state==='serve'){
+   if(!server&&(code==='KeyJ'||code==='Enter')){serve();return}
+   if(manual){requestSwing(kind);return}
+   if(!server)return
+ }
  const p=players[0];
  if(code==='KeyW'||code==='ArrowUp')jump(p);
  if(code.startsWith('Shift')&&(bird||lateral())){
@@ -2506,17 +2577,21 @@ function press(code){
    if(lateral()||abs(offset)>7)dash(p,lateral()||Math.sign(offset),lateral()?127:abs(offset));
  }
  if(state!=='play')return;
- if(powerPlan){if(code==='KeyL'&&powerPlan.kind!=='ultimate'){powerPlan.kind='drop'}return}
- const kind={KeyJ:'clear',KeyK:'smash',KeyL:'drop',Space:'ultimate'}[code];
+ if(powerPlan){
+   if(code==='KeyL'&&powerPlan.kind!=='ultimate')powerPlan.kind='drop';
+   if(manual)powerPlan.follow=kind;
+   return
+ }
  if(!kind)return;
  if(kind==='ultimate'&&p.energy<100){msg('能量蓄满后可释放必杀',.92);return}
  planOpportunity();
  pressed={type:kind,at:clock,until:clock+(kind==='ultimate'?.95:kind==='smash'?.61:.32),perfect:!!hint?.gold};
- if(bird.side===1){
-  tryHuman();
-  if(!powerPlan&&bird.side===1&&p.swing<0&&kind!=='ultimate'&&!(kind==='smash'&&bird.above)&&bird.volley-bird.t<.15){
-    p.swing=0;p.kind=kind;p.duration=.33;p.hitX=63;p.hitY=clamp(bird.y-p.y,-137,-30);sound('swing',.45)
-  }
+ const incoming=bird;
+ if(bird.side===1)tryHuman();
+ if(powerPlan||bird!==incoming)return;
+ if(manual)requestSwing(kind);
+ else if(kind==='drop'&&bird.side===1&&p.swing<0&&bird.volley-bird.t<.15){
+   p.swing=0;p.kind=kind;p.duration=.33;p.hitX=63;p.hitY=clamp(bird.y-p.y,-137,-30);sound('swing',.45)
  }
 }
 const controls=['KeyO','KeyM','KeyF','Escape','KeyP','KeyH','KeyR','KeyT','KeyQ','KeyA','KeyD','KeyW','ArrowLeft','ArrowRight','ArrowUp','KeyJ','KeyK','KeyL','ShiftLeft','ShiftRight','Space','Enter'];
@@ -2718,6 +2793,12 @@ function receive(r,d){
    if(d.pt!==score[0]+score[1]||!['serve','play'].includes(state)||![d.x,d.y,d.vx,d.vy,d.e,d.w].every(Number.isFinite))break;
    if(d.x<45||d.x>450||d.y<280||d.y>445||abs(d.vx)>1200||abs(d.vy)>950)break;
    r.remote={x:960-d.x,y:d.y,vx:-d.vx,vy:d.vy,e:clamp(d.e,0,100),dash:!!d.d,w:clamp(d.w,-1,.35),dt:0};break;
+  case 'swing':
+   // Purely visual. A real return still requires a validated shot message.
+   if(overlay||!['serve','play'].includes(state)||d.pt!==score[0]+score[1]||d.n!==rally)break;
+   if(!['clear','smash'].includes(d.k)||!Number.isFinite(d.wait))break;
+   if(room.remote?.w>=0&&bird?.side===0)break;
+   startSwing(players[1],d.k,clamp(d.wait,0,.31));break;
   case 'shot':applyShot(r,d);break;
   case 'result':
    if(state!=='play'||bird?.side!==0||d.n!==rally||d.pt!==score[0]+score[1]||!['floor','net'].includes(d.why))break;
@@ -2747,7 +2828,7 @@ function followRival(dt){
  p.x=mix(p.x,tx,k);p.y=mix(p.y,ty,k);
  if(!p.grounded&&p.y>443)p.land=.18;
  p.vx=v.vx;p.vy=v.vy;p.grounded=p.y>443;p.energy=v.e;p.dash=v.dash&&v.dt<.1?.1:0;
- if(v.w>=0&&bird?.side===0){p.swing=v.w;p.hitY=-153;p.hitX=55;p.kind='smash'}
+ if(v.w>=0&&bird?.side===0){endFreeSwing(p);p.swing=v.w;p.hitY=-153;p.hitX=55;p.kind='smash'}
  if(v.dash&&v.dt<.1){
    p.after-=dt;if(p.after<=0){ghosts.push({p:{...p},life:.17});p.after=.026}
  }
@@ -3405,6 +3486,7 @@ function paintKeys(){
 }
 function tags(){
  for(const p of players){
+   if(p.swing>=0)continue;
    const x=p.x,y=round(p.y-170*(p.scaleY||1)-22+sin(time*3)*2),c=p.side?'#ff846a':'#56ffe4',w=p.side?46:38;
    frame(x-w/2,y-11,w,23,nav,2);
    px(p.side?(duel?'2P':'CPU'):'1P',x,y,2,c);
@@ -3508,7 +3590,7 @@ function statusBar(){
   }else txt('对手发球',480,192,24,'#fff',1000,'center',6)
  }
  if(state==='play'){
-  if(hint&&!powerPlan&&p.grounded){
+  if(hint&&!powerPlan&&p.grounded&&!(p.free&&p.kind==='smash'&&p.swing>.16&&p.swing<.72)){
    const x=clamp(p.x,86,425),y=clamp(p.y-170*(p.scaleY||1)-26,93,278);
    if(hint.gold){
       frame(x-48,y-16,96,32,nav,3);frame(x-45,y-13,90,26,gold,2);
@@ -3518,7 +3600,7 @@ function statusBar(){
       for(let i=0;i<2;i++){const ax=x+d*(i*12-6);line(nav,8,ax-d*4,y-8,ax+d*4,y,ax-d*4,y+8);line(gold,4,ax-d*4,y-8,ax+d*4,y,ax-d*4,y+8)}
    }
   }
-  if(!bird.above&&bird.side===1&&bird.x<650&&bird.x>p.x+65){
+  if(!bird.above&&bird.side===1&&bird.x<650&&bird.x>p.x+65&&!p.free){
     const x=clamp(p.x,64,429);frame(x-43,248,86,27,nav,2);if(!mobile)px('J',x-24,261,2,gold);txt(bird.sm?'反击!':'接球!',mobile?x:x+10,261,mobile?21:15,ice);
   }
   const y=471;
