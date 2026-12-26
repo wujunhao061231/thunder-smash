@@ -1,6 +1,6 @@
 # 雷霆羽球 · Thunder Smash
 
-[打开游戏](https://wujunhao061231.github.io/thunder-smash/)
+[Cloudflare 入口](https://thunder-smash-duel.campus-tours-124e89.workers.dev/) · [GitHub Pages 入口](https://wujunhao061231.github.io/thunder-smash/)
 
 这是一个适配手机和电脑的 2D 动漫风羽毛球游戏。选择单机对战、扣杀训练或好友联机，先到 7 分获胜。
 
@@ -18,14 +18,28 @@
 
 一人选择「好友联机」并创建房间。另一人打开邀请链接，或在网页里输入 8 位房间码。两位玩家都控制自己屏幕左侧的人物。只和信任的好友分享房间码。双方都可以在场上查看延迟。
 
-游戏内置 PeerJS，通过公共信令服务配对并用 WebRTC 交换比赛数据。联机需要两端网络允许这些连接。单机和训练不需要联机服务。
+两个入口共用 Cloudflare 房间。配对成功后可以直接开打。左上角显示当前通道和往返延迟。显示「直连」时，双方通过 WebRTC 交换比赛数据。无法直连时，游戏自动使用 Cloudflare WebSocket 中继，显示「中继」。只打开单机或训练模式不会连接房间服务。
 
-## 放到自己的服务器
+一方短暂掉线时，保留双方页面，游戏会尝试重连。重连成功后保留比分，当前一球重新发球。主动退出会关闭房间。若好友进入旧版大厅，请双方刷新网页后重新开房。
 
-把本仓库的 index.html 上传到一个可公开访问的静态网站目录，作为默认首页。例如把文件放在网站根目录下的 badminton 文件夹里，游戏地址就可以是 https://example.com/badminton/ 。上线时请替换为自己的域名并配置 HTTPS。浏览器复制邀请链接时会使用当前网址。
+## 部署到 Cloudflare
 
-没有构建或数据库依赖。图像、音效与游戏代码在同一个 HTML 文件中。可直接下载在浏览器中打开离线单机版。在自己的服务器上托管网页时，好友联机仍然默认使用 PeerJS 公共服务。
+仓库内的 `cloudflare/src/index.js` 负责双人配对、交换连接信息和转发消息。每个八位房间号对应一个 Durable Object。服务只在当前房间连接里保留席位信息，不保存比赛录像或聊天记录。
 
-## 第三方组件
+在仓库根目录执行以下命令，准备静态页面并部署到已登录的 Cloudflare 账号。
 
-PeerJS 及其依赖的许可声明保留在 index.html 中。
+```sh
+cd cloudflare
+node prepare.mjs
+npx wrangler@4 deploy
+```
+
+可以把最后一行换成 `npx wrangler@4 dev --local` 在本机运行。浏览器打开 [本地联机版](http://127.0.0.1:8787/)。服务状态可通过同域的 `/health` 检查。
+
+## 自己的网页服务器
+
+上传根目录的 `index.html` 就能玩单机和训练。使用自己的域名联机时，请在 `cloudflare/src/index.js` 的 `origins` 添加网页来源，包含协议和域名，不加路径。将 `index.html` 中的 `duelOrigin` 指向自己部署的 Worker 后重新发布。直接在 Worker 的 workers.dev 地址打开时，网页自动连接同域房间。使用 HTTPS 托管，方便复制邀请链接。
+
+## 技术资料
+
+实时配对采用 [Cloudflare Durable Objects 的 WebSocket 接口](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)，网页与游戏资源通过 [Workers 静态资源绑定](https://developers.cloudflare.com/workers/static-assets/binding/) 提供。
