@@ -2323,7 +2323,36 @@ function makeFlight(side,x,y,target,kind){
 function launch(side,x,y,target,kind){
  bird=makeFlight(side,x,y,target,kind);
  state='play';powerPlan=null;pressed=null;hint=null;
- if(duel)outgoing(bird);else if(side===0)ai=cpuStrategy(bird);
+ if(duel){
+   if(!side)prepareOutgoing(bird,room.rtt);
+   outgoing(bird)
+ }else if(side===0)ai=cpuStrategy(bird);
+}
+// Only the hitter's preview needs a network clock. The opponent receives
+// the original trajectory and the full input window, including jump timing.
+function prepareOutgoing(b,rtt){
+ b.elapsed=b.anchor=0;b.delay=clamp((rtt||0)*.001,0,.55);
+ const intoNet=sample(b,b.netTime).y>=netTop-4;
+ b.contact=intoNet?b.netTime:clamp(b.above?b.high:b.volley,b.netTime,b.dur)
+}
+function outgoingTime(b,dt){
+ const wall=b.elapsed+=dt;
+ // Lock the budget for this shot so a route switch cannot jerk the shuttle.
+ if(!b.delay&&b.contact-b.t>.10&&room.rtt){
+   b.anchor=b.t;b.delay=clamp(room.rtt*.001,0,.55)
+ }
+ const end=b.contact,delay=b.delay;
+ if(delay<.003)return wall;
+ if(wall>=end+delay)return wall-delay;
+ // Invert wall time = flight time + delay * smoothstep(flight / contact).
+ // Start with a fast launch and approach the interception point continuously.
+ let lo=b.t,hi=Math.min(wall,end);
+ if(hi<=lo)return lo;
+ for(let k=0;k<12;k++){
+   const m=(lo+hi)*.5,u=(m-b.anchor)/(end-b.anchor);
+   if(m+delay*u*u*(3-2*u)<wall)lo=m;else hi=m
+ }
+ return (lo+hi)*.5
 }
 function serve(){
  if(state!=='serve'||duel&&server)return;
@@ -2493,7 +2522,7 @@ function returnHit(p,kind,target){
 }
 function endPoint(side,reason){
  if(state!=='play')return;
- if(duel&&bird.side===1)sendNet('result',{n:rally,pt:score[0]+score[1],why:reason});
+ if(duel&&bird.side===1&&!sendNet('result',{n:rally,pt:score[0]+score[1],why:reason}))lost(room);
  winSide=side;state='point';elapsed=0;hint=null;powerPlan=null;pressed=null;
  if(!practice){
    score[side]++;server=side;
@@ -2516,11 +2545,9 @@ function nextPoint(){
 }
 function stepBird(dt){
  const b=bird;if(!b||b.stopped)return;
- if(duel&&!b.side){
-   if(b.awaited){b.awaited+=dt;if(b.awaited>3.5)lost(room);return}
-   dt*=b.dur/(b.dur+Math.min(.24,b.dur*.24,room.rtt*.00089));
- }
- const before=b.t;b.t+=dt;
+ if(duel&&!b.side&&b.awaited){b.awaited+=dt;if(b.awaited>3.5)lost(room);return}
+ const before=b.t;
+ b.t=duel&&!b.side?outgoingTime(b,dt):before+dt;
  const {x,y}=sample(b,b.t);
  b.angle=Math.atan2(y-b.y,x-b.x);b.x=x;b.y=y;
  if(before<b.netTime&&b.t>=b.netTime&&sample(b,b.netTime).y>=netTop-4){
@@ -2670,21 +2697,103 @@ function toEdge(r,data){
  try{r.socket.send(JSON.stringify(data));return true}catch(e){return false}
 }
 function closeRTC(r){
- const pc=r.pc,dc=r.dc;
- r.pc=r.dc=null;r.direct=r.peerDirect=false;r.ice=[];r.upgradeBy=0;
- try{dc?.close();pc?.close()}catch(e){}
+ const pc=r.pc,dc=r.dc,poses=r.poses;
+ r.pc=r.dc=r.poses=r.bindPose=null;r.direct=r.peerDirect=r.rtcReady=r.smart=false;r.ice=[];r.upgradeBy=0;
+ r.times=[[],[]];r.probes=[];r.lastProbe=0;r.lastSwitch=0;r.scouting=false;
+ try{poses?.close();dc?.close();pc?.close()}catch(e){}
 }
-function relay(r){
+function relay(r,announce=true){
  if(!r.pc)return;
+ const retry=r.pendingShot,control=r.control;
  closeRTC(r);r.lastPing=r.rtt=0;
- toEdge(r,{t:'relay'})
+ if(announce)toEdge(r,{t:'relay'});
+ // send() can succeed just before a channel dies. Only replay the last
+ // unconfirmed hit or result. Point, rally and possession reject repeats.
+ if(r.paired){
+   if(r.restart?.g===r.g)toEdge(r,{t:'game',data:r.restart});
+   if(retry?.g===r.g)toEdge(r,{t:'game',data:retry});
+   if(control?.g===r.g)toEdge(r,{t:'game',data:control})
+ }
+ r.pendingShot=r.control=r.restart=null;
+ if(r.live&&r.paired)sendLocation(true)
+}
+function writeRTC(channel,packet){
+ if(channel?.readyState!=='open')return false;
+ try{channel.send(JSON.stringify(packet));return true}catch(e){return false}
+}
+function setRoute(r,direct){
+ if(!r.smart||!r.rtcReady||direct===r.direct)return;
+ if(r.host&&!toEdge(r,{t:'route',direct}))return;
+ r.direct=direct;r.lastSwitch=now();r.lastPing=0;r.probes=[];r.pings=[];
+ r.lastReliable=r.lastSeen=r.lastSwitch;
+ const times=r.times[+direct],latest=times[times.length-1];
+ r.rtt=latest&&r.lastSwitch-latest.at<1800?round(latest.ms):0;
+ if(!direct){
+   for(const packet of [r.restart,r.pendingShot,r.control])
+     if(packet?.g===r.g)toEdge(r,{t:'game',data:packet})
+ }
+ sendLocation(true)
+}
+function measureRoute(r,direct,time){
+ const n=now(),ms=Math.max(1,n-time);
+ if(!Number.isFinite(ms)||time>n||ms>6000)return;
+ const row=r.times[+direct];
+ row.push({ms,at:n});
+ if(row.length>3)row.shift();
+ if(direct===r.direct){
+   r.lastSeen=n;
+   r.rtt=round(r.rtt?mix(r.rtt,ms,.35):ms)
+ }
+ // One decision maker, three recent samples on each path and a cooldown.
+ // Ignore outliers and stay on the current route when the gap is small.
+ if(!r.host||!r.smart||!r.rtcReady)return;
+ if(r.scouting){
+   if(r.times[1].length<2||!r.times[0].length)return;
+   const [ws,rtc]=r.times.map(a=>Math.min(...a.map(s=>s.ms)));
+   r.scouting=false;
+   if(rtc<=ws+Math.max(12,ws*.04))setRoute(r,true);
+   return
+ }
+ if(n-r.lastSwitch<4600)return;
+ if(r.times.some(a=>a.length<3||n-a[0].at>5200))return;
+ const [ws,rtc]=r.times.map(a=>a.map(s=>s.ms).sort((x,y)=>x-y)[1]);
+ if(r.direct&&rtc-ws>Math.max(22,rtc*.1))setRoute(r,false);
+ else if(!r.direct&&ws-rtc>Math.max(12,ws*.06))setRoute(r,true)
+}
+function checkStandby(r,n){
+ if(!r.host||!r.smart||!r.rtcReady||n-r.lastProbe<(r.scouting?350:1000))return;
+ // Healthy direct games have no need for continuous relay probes.
+ if(r.direct&&r.rtt&&r.rtt<65&&n-r.lastProbe<12000)return;
+ r.lastProbe=n;
+ const data={t:'probe',time:n};
+ if(r.direct?toEdge(r,data):writeRTC(r.dc,data)){
+   r.probes.push(n);if(r.probes.length>6)r.probes.shift()
+ }
+}
+function receiveProbe(r,d,direct){
+ if(!r.smart||!r.rtcReady||!Number.isFinite(d.time))return;
+ if(d.t==='probe'&&!r.host){
+   const echo={t:'echo',time:d.time};
+   if(direct)writeRTC(r.dc,echo);else toEdge(r,echo)
+ }else if(d.t==='echo'&&r.host&&r.probes.includes(d.time)){
+   r.probes.splice(r.probes.indexOf(d.time),1);measureRoute(r,direct,d.time)
+ }
 }
 function sendNet(t,data={}){
  const r=room;
  if(!r?.paired||r.reconnecting&&!['begin','leave'].includes(t))return false;
  const packet={t,g:r.g,...data};
+ if(t==='pause'&&r.smart)packet.q=++r.controlSeq;
+ if(t==='shot'||t==='result')r.pendingShot=r.direct?packet:null;
+ if(t==='begin')r.restart=r.direct?packet:null;
+ if(t==='pause'||t==='rematch')r.control=r.direct?packet:null;
  if(r.direct){
-   try{r.dc.send(JSON.stringify(packet));return true}catch(e){relay(r)}
+   if(t==='pos'&&r.smart&&r.poses?.readyState==='open'){
+     if(r.poses.bufferedAmount>1400)return false;
+     if(writeRTC(r.poses,packet))return true
+   }
+   if(writeRTC(r.dc,packet))return true;
+   relay(r)
  }
  return toEdge(r,{t:'game',data:packet})
 }
@@ -2701,7 +2810,7 @@ function failRoom(text){
  const last=room;disconnect(false);showLobby(text);if(last&&!last.host)digits=last.id
 }
 function awaitingPeer(r){
- closeRTC(r);r.paired=false;
+ closeRTC(r);r.paired=false;r.pendingShot=r.control=r.restart=null;
  if(!r.live||r.reconnecting)return;
  r.reconnecting=true;r.until=now()+38000;r.remote=null;
  held.clear();pressed=null;overlay='relink'
@@ -2718,8 +2827,16 @@ function lost(r){
  }
 }
 function acceptRTC(r){
- if(r.direct||!r.peerDirect||r.dc?.readyState!=='open')return;
- r.direct=true;r.upgradeBy=0;r.lastPing=r.rtt=0;
+ if(r.rtcReady||!r.peerDirect||r.dc?.readyState!=='open')return;
+ r.rtcReady=true;r.upgradeBy=0;
+ if(r.smart){
+   // Stay playable on the established socket until the new path is measured.
+   if(r.host){
+     r.scouting=true;
+     try{r.bindPose(r.pc.createDataChannel('poses',{ordered:false,maxRetransmits:0}))}catch(e){}
+     checkStandby(r,now())
+   }
+ }else{r.direct=true;r.lastPing=r.rtt=0;r.lastReliable=r.lastSeen=now()}
  sendLocation(true)
 }
 function prepareRTC(r){
@@ -2728,14 +2845,26 @@ function prepareRTC(r){
    const pc=r.pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.cloudflare.com:3478'}]});
    r.upgradeBy=now()+10000;
    const current=()=>room===r&&r.pc===pc;
+   r.bindPose=ch=>{
+     if(!current()||r.poses){ch.close();return}
+     r.poses=ch;
+     ch.onmessage=e=>{
+       if(!current()||!r.smart||!r.paired||typeof e.data!=='string'||e.data.length>450)return;
+       let d;try{d=JSON.parse(e.data)}catch(e){return}
+       if(d?.t==='pos'&&Number.isSafeInteger(d.q))receive(r,d,true)
+     };
+     ch.onclose=ch.onerror=()=>{if(current()&&r.poses===ch)r.poses=null}
+   };
    function connect(dc){
+     if(dc.label==='poses'){r.bindPose(dc);return}
      if(!current()||r.dc||dc.label!=='court'){dc.close();return}
      r.dc=dc;
-     dc.onopen=()=>{if(current()){toEdge(r,{t:'direct'});acceptRTC(r)}};
+     dc.onopen=()=>{if(current()){toEdge(r,{t:'direct',v:2});acceptRTC(r)}};
      dc.onmessage=e=>{
        if(!current()||typeof e.data!=='string'||e.data.length>2048)return;
        let d;try{d=JSON.parse(e.data)}catch(e){return}
-       if(d&&typeof d==='object')receive(r,d)
+       if(d?.t==='probe'||d?.t==='echo')receiveProbe(r,d,true);
+       else if(d&&typeof d==='object')receive(r,d,true)
      };
      dc.onerror=dc.onclose=()=>{if(current())relay(r)}
    }
@@ -2784,10 +2913,12 @@ function edgeMessage(r,d){
    if(r.paired)prepareRTC(r);
    break;
   case 'signal':if(r.paired)signalRTC(r,d.data);break;
-  case 'direct':if(r.pc){r.peerDirect=true;acceptRTC(r)}break;
-  case 'relay':closeRTC(r);r.rtt=r.lastPing=0;break;
+  case 'direct':if(r.pc){r.smart=d.v===2;r.peerDirect=true;acceptRTC(r)}break;
+  case 'relay':relay(r,false);break;
+  case 'probe':case 'echo':receiveProbe(r,d,false);break;
+  case 'route':if(!r.host&&typeof d.direct==='boolean')setRoute(r,d.direct);break;
   case 'game':
-   if(r.paired&&d.data&&!(r.direct&&d.data.t==='pos'))receive(r,d.data);
+   if(r.paired&&d.data&&!(r.direct&&d.data.t==='pos'&&!Number.isSafeInteger(d.data.q)))receive(r,d.data,false);
    break;
   case 'offline':awaitingPeer(r);break;
   case 'left':failRoom('好友已离开，房间已关闭');break;
@@ -2830,9 +2961,15 @@ function roomTick(r){
  if(n-r.edgeSeen>34000){lost(r);return}
  if(n-r.keep>20000){r.keep=n;toEdge(r,{t:'keep'})}
  if(!r.live||!r.paired||r.reconnecting)return;
- if(n-r.lastPing>1000){r.lastPing=n;sendNet('ping',{time:n})}
- if(n-r.lastSeen>3200&&r.direct)relay(r);
+ if(!r.lastPing||n-r.lastPing>1000)pingPeer(r,n);
+ checkStandby(r,n);
+ if(r.direct&&(n-r.lastSeen>3200||n-r.lastReliable>3500))relay(r);
  if(n-r.lastSeen>5900)lost(r)
+}
+function pingPeer(r,n){
+ r.lastPing=n;
+ r.pings.push(n);if(r.pings.length>6)r.pings.shift();
+ sendNet('ping',{time:n})
 }
 function linkRoom(host){
  if(!host&&digits.length!==8){roomNote='请输入好友发来的 8 位房间码';return}
@@ -2855,29 +2992,35 @@ function beginRoundTrip(r,resume=false){
 function setDuel(r,sc,e,s,resume){
  const oldStats=stats;
  duel=true;r.live=true;r.reconnecting=false;r.remote=null;r.meAgain=r.themAgain=false;
+ r.txPose=r.rxPose=r.controlSeq=r.lastControl=0;r.pendingShot=r.control=null;r.motion='';
+ r.pings=[];r.lastReliable=now();
  r.otherPaused=r.mePaused=false;r.lastSeen=now();r.lastPing=0;
  start(false);server=s;score=sc;resetRound(true);
  players[0].energy=e[0];players[1].energy=e[1];
  if(resume&&oldStats)stats=oldStats;
  if(Math.max(...score)>=7){state='finish';winSide=score[0]>=7?0:1}
  else msg(resume?'已重连 · 本球重新发球':'已连接 · 你在左侧',1.65);
- sound('ready');sendLocation(true)
+ sound('ready');sendLocation(true);pingPeer(r,now())
 }
 function sendLocation(force=false){
  if(!duel||!room?.paired||room.reconnecting)return;
  const n=now();
- const channel=room.direct?room.dc:room.socket;
- if(!force&&(n-room.lastPos<(room.direct?32:49)||channel?.bufferedAmount>8192))return;
+ const channel=room.direct?(room.poses||room.dc):room.socket;
  const p=players[0];
  const idle=!p.vx&&p.grounded&&!powerPlan&&p.dash<=0;
+ const motion=Math.sign(p.vx)+3*(+p.grounded)+6*(+(p.dash>0))+12*(!!powerPlan);
+ const changed=motion!==room.motion;
+ if(!force&&(n-room.lastPos<(changed?9:room.direct?23:32)||channel?.bufferedAmount>4096))return;
  if(!force&&idle&&room.still&&room.restX===p.x&&room.restEnergy===p.energy&&n-room.lastPos<500)return;
- room.lastPos=n;room.still=idle;room.restX=p.x;room.restEnergy=p.energy;
- sendNet('pos',{pt:score[0]+score[1],x:round(p.x),y:round(p.y),vx:round(p.vx),vy:round(p.vy),e:p.energy,d:p.dash>0,w:powerPlan?Math.max(0,p.swing):-1})
+ room.lastPos=n;room.still=idle;room.motion=motion;room.restX=p.x;room.restEnergy=p.energy;
+ const pos={pt:score[0]+score[1],x:round(p.x),y:round(p.y),vx:round(p.vx),vy:round(p.vy),e:p.energy,d:p.dash>0,w:powerPlan?Math.max(0,p.swing):-1};
+ if(room.smart){pos.q=++room.txPose;pos.n=rally}
+ sendNet('pos',pos)
 }
 function outgoing(b){
  if(!duel||b.side)return;
  const p=players[0];
- sendNet('shot',{pt:score[0]+score[1],n:rally,k:b.kind,x:b.x0,y:b.y0,to:b.end,px:p.x,py:p.y,e:p.energy})
+ if(!sendNet('shot',{pt:score[0]+score[1],n:rally,k:b.kind,x:b.x0,y:b.y0,to:b.end,px:p.x,py:p.y,e:p.energy}))lost(room)
 }
 function applyShot(r,d){
  if(!Number.isInteger(d.n)||d.n<0||d.pt!==score[0]+score[1])return;
@@ -2888,7 +3031,7 @@ function applyShot(r,d){
  if(isServe?(state!=='serve'||!server||d.n!==0):(state!=='play'||bird?.side!==0||d.n!==rally+1))return;
  let p=players[1];
  p.x=clamp(960-d.px,518,907);p.y=clamp(d.py,288,444);p.grounded=p.y>=443;p.energy=d.e;
- r.remote=null;
+ r.remote=r.pendingShot=null;
  const x=960-d.x,y=d.y,block=bird?.sm;
  stroke(p,y,['ultimate','perfect','smash'].includes(d.k)?.49:.39,x,d.k);
  rally=d.n;stats.rallies=Math.max(stats.rallies,rally);
@@ -2897,9 +3040,10 @@ function applyShot(r,d){
  impact(x,y,d.k,1);
  if(d.k==='counter')label(p.x,p.y-125,'闪电反击',gold,20,.6);
 }
-function receive(r,d){
+function receive(r,d,direct=false){
  if(typeof d.t!=='string')return;
- r.lastSeen=now();
+ if(direct===r.direct)r.lastSeen=now();
+ if(direct&&d.t!=='pos')r.lastReliable=now();
  if(d.t==='busy'){failRoom('这个房间已经有两位玩家了');return}
  if(d.t==='leave'){failRoom('好友已离开，房间已关闭');return}
  if(d.t==='begin'&&!r.host&&Number.isInteger(d.g)&&d.g>r.g){
@@ -2909,11 +3053,24 @@ function receive(r,d){
  }
  if(!r.live||d.g!==r.g||r.reconnecting)return;
  switch(d.t){
-  case 'ping':if(Number.isFinite(d.time))sendNet('pong',{time:d.time});break;
-  case 'pong':if(Number.isFinite(d.time)&&now()>=d.time){const ms=clamp(now()-d.time,1,999);r.rtt=round(r.rtt?mix(r.rtt,ms,.35):ms)}break;
+  case 'ping':
+   if(Number.isFinite(d.time)){
+     const pong={t:'pong',g:r.g,time:d.time};
+     if(direct)writeRTC(r.dc,pong);else toEdge(r,{t:'game',data:pong})
+   }
+   break;
+  case 'pong':
+   if(direct===r.direct&&r.pings.includes(d.time)){
+     r.pings.splice(r.pings.indexOf(d.time),1);measureRoute(r,direct,d.time)
+   }
+   break;
   case 'pos':
    if(d.pt!==score[0]+score[1]||!['serve','play'].includes(state)||![d.x,d.y,d.vx,d.vy,d.e,d.w].every(Number.isFinite))break;
    if(d.x<45||d.x>450||d.y<280||d.y>445||abs(d.vx)>1200||abs(d.vy)>950)break;
+   if(d.q!==undefined){
+     if(!Number.isSafeInteger(d.q)||d.q<=r.rxPose||d.n!==rally)break;
+     r.rxPose=d.q
+   }else if(r.smart&&r.rxPose)break;
    r.remote={x:960-d.x,y:d.y,vx:-d.vx,vy:d.vy,e:clamp(d.e,0,100),dash:!!d.d,w:clamp(d.w,-1,.35),dt:0};break;
   case 'swing':
    // Purely visual. A real return still requires a validated shot message.
@@ -2924,12 +3081,17 @@ function receive(r,d){
   case 'shot':applyShot(r,d);break;
   case 'result':
    if(state!=='play'||bird?.side!==0||d.n!==rally||d.pt!==score[0]+score[1]||!['floor','net'].includes(d.why))break;
+   r.pendingShot=null;
    if(d.why==='floor'){bird.x=bird.end;bird.y=floor-4;groundFX(bird)}
    else{bird.x=net;bird.y=netTop;sound('net')}
    endPoint(d.why==='floor'?0:1,d.why);
    break;
   case 'pause':
    if(state==='finish')break;
+   if(d.q!==undefined){
+     if(!Number.isSafeInteger(d.q)||d.q<=r.lastControl)break;
+     r.lastControl=d.q
+   }else if(r.smart&&r.lastControl)break;
    r.otherPaused=!!d.on;
    if(!r.mePaused)overlay=r.otherPaused?'peerpause':'';
    held.clear();pressed=null;break;
@@ -2945,8 +3107,10 @@ function followRival(dt){
  progressPose(p,dt);
  if(!v)return;
  v.dt+=dt;
- const lead=Math.min(v.dt,.046),k=1-Math.exp(-dt*48);
- const tx=clamp(v.x+v.vx*lead,518,907),ty=clamp(v.y+v.vy*lead,290,floor);
+ // Extrapolate only the next few frames. Stale packets can't push a
+ // stopped player across the court or leave a jump suspended in midair.
+ const lead=Math.min(v.dt+.010+room.rtt*.0005,v.dash?.045:.088),k=1-Math.exp(-dt*65);
+ const tx=clamp(v.x+v.vx*lead,518,907),ty=clamp(v.y+v.vy*lead+(v.y<floor||v.vy<0?.5*grav*lead*lead:0),290,floor);
  p.x=mix(p.x,tx,k);p.y=mix(p.y,ty,k);
  if(!p.grounded&&p.y>443)p.land=.18;
  p.vx=v.vx;p.vy=v.vy;p.grounded=p.y>443;p.energy=v.e;p.dash=v.dash&&v.dt<.1?.1:0;
@@ -4098,7 +4262,7 @@ function renderPopup(){
      }else if(stage==='invite'){
        html+='<p>将房间码'+(isWeb?'或邀请链接':'')+'发给好友</p><output id="roomid"></output><div class="row">'+btn('copy','复制房间码',isWeb?'':'yellow')+(isWeb?btn('share','复制邀请链接','yellow'):'')+'</div><div id="notice"></div>'
      }else html+='<div id="notice"></div>'+btn('back','取消');
-     html+='<p class="fine">Cloudflare 配对 · 优先直连，自动中继</p>'
+     html+='<p class="fine">直连和中继会自动测速，延迟接近时优先直连</p>'
    }else if(id==='pause'){
      html='<h2>'+(practice?'训练暂停':'比赛暂停')+'</h2>'+btn('close','继续游戏','yellow')+
        '<div class="row">'+btn('help','操作说明')+btn('mute',muted?'音效关闭':'音效开启')+'</div><div class="row">'+btn('speed',lightMode?'流畅优先':'画质自动')+btn('vibe',shakeOn?'震感开':'震感关')+btn('full','全屏')+'</div><div class="row">'+(duel?'':btn('restart','重新开始'))+btn('exit',duel?'离开房间':'返回菜单')+'</div>'

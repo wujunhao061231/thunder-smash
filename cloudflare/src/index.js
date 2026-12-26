@@ -48,6 +48,10 @@ function gamePacket(data, role) {
   const keys = fields.get(data.t);
   for (const k of Object.keys(data)) {
     if (k === 't') continue;
+    if ((data.t === 'pos' && (k === 'q' || k === 'n')) || (data.t === 'pause' && k === 'q')) {
+      if (!Number.isSafeInteger(data[k]) || data[k] < 0) return false;
+      continue;
+    }
     if (k !== 'g' && !keys.includes(k)) return false;
     const v = data[k];
     if (k === 'k') { if (!shots.includes(v)) return false; }
@@ -195,7 +199,14 @@ export class MatchRoom extends DurableObject {
     const peer = this[other(m.role)];
     if (!peer) return;
     switch (d.t) {
-      case 'direct': case 'relay': return this.send(peer, { t: d.t });
+      case 'direct': return this.send(peer, d.v === 2 ? { t: 'direct', v: 2 } : { t: 'direct' });
+      case 'relay': return this.send(peer, { t: d.t });
+      case 'route':
+        if (m.role === 'host' && typeof d.direct === 'boolean') return this.send(peer, { t: 'route', direct: d.direct });
+        break;
+      case 'probe': case 'echo':
+        if (Number.isFinite(d.time) && d.time >= 0) return this.send(peer, { t: d.t, time: d.time });
+        break;
       case 'signal':
         if (signalPacket(d.data)) return this.send(peer, { t: 'signal', data: d.data });
         break;
