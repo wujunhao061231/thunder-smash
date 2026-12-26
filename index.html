@@ -2690,6 +2690,32 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)onBlur()});
 const ownWorker=location.hostname.endsWith('.workers.dev')||
   (['127.0.0.1','localhost'].includes(location.hostname)&&location.port==='8787');
 const duelOrigin=ownWorker?location.origin:'https://thunder-smash-duel.campus-tours-124e89.workers.dev';
+const extraOrigin='https://thunder-smash-bay.wujunhao367.chatgpt.site';
+let preferredPath='';
+function inChatBrowser(){
+ return /MicroMessenger|QQ\/[\d.]+|QQBrowserLite|QQTheme\//i.test(navigator.userAgent)
+}
+function roomRoutes(){
+ const servers=[duelOrigin];
+ // Only the public game supports this secondary gateway. Local deployments
+ // and third-party copies must not send room codes to a different service.
+ if(duelOrigin==='https://thunder-smash-duel.campus-tours-124e89.workers.dev'&&
+    [duelOrigin,extraOrigin,'https://wujunhao061231.github.io'].includes(location.origin))servers.push(extraOrigin);
+ const paths=[];
+ for(const http of [false,true]){
+   if(http?(!window.fetch||!window.AbortController):!window.WebSocket)continue;
+   for(const origin of servers)paths.push({origin,http,id:(http?'https':'ws')+origin})
+ }
+ const index=paths.findIndex(a=>a.id===preferredPath);
+ if(index>0)paths.unshift(paths.splice(index,1)[0]);
+ return paths
+}
+function noConnection(r){
+ if(navigator.onLine===false)return '网络已断开，联网后再试';
+ const why=r.opened?'已连接，但房间服务没有响应。':'无法连接房间服务。';
+ if(inChatBrowser())return why+'点右上角「…」用浏览器打开，或切换到手机流量再试';
+ return why+'请切换 Wi-Fi 或手机流量，再用系统浏览器重试'
+}
 let room=null,duel=false,stage='home',digits='',roomNote='';
 const now=()=>performance.now();
 function token(n=8){
@@ -2824,13 +2850,20 @@ function awaitingPeer(r){
 }
 function lost(r){
  if(room!==r)return;
+ const accepted=r.accepted;
  awaitingPeer(r);
  const socket=r.socket;r.socket=null;
  try{socket?.close()}catch(e){}
- r.retryAt=now()+900;
+ if(!r.paths){r.retryAt=now()+900;return}
+ if(accepted){r.paths=roomRoutes();r.pathIndex=0}
+ else r.pathIndex++;
+ r.accepted=false;r.retryAt=now()+(accepted?550:40);
  if(!r.live){
-   if(stage==='invite'){stage='linking';roomNote='正在恢复房间…';r.until=now()+14000}
-   if(++r.failures>3)failRoom('房间服务暂时不可用，请稍后重试')
+   if(stage==='invite'){stage='linking';roomNote='正在恢复房间…';r.until=now()+22500}
+   if(r.pathIndex>=r.paths.length){preferredPath='';failRoom(noConnection(r));return}
+   if(!accepted)roomNote=r.paths[r.pathIndex].http?'正在尝试兼容连接…':'正在尝试备用线路…'
+ }else if(r.pathIndex>=r.paths.length){
+   r.pathIndex=0;r.retryAt=now()+900
  }
 }
 function acceptRTC(r){
@@ -2911,8 +2944,12 @@ async function signalRTC(r,d){
 function edgeMessage(r,d){
  switch(d.t){
   case 'ready':
-   r.failures=0;
-   if(!r.live&&r.host){stage='invite';roomNote='房间已创建，等待好友加入'}
+   r.accepted=true;r.ackBy=0;
+   preferredPath=r.paths[r.pathIndex].id;
+   if(!r.live&&r.host){
+     const mode=r.socket.http?'兼容连接':r.paths[r.pathIndex].origin===extraOrigin?'备用线路':'房间已创建';
+     stage='invite';roomNote=mode+'，等待好友加入'
+   }
    break;
   case 'pair':
    closeRTC(r);r.paired=true;r.rtt=0;r.lastSeen=now();
@@ -2940,30 +2977,36 @@ function edgeMessage(r,d){
 }
 function openEdge(r){
  if(room!==r)return;
+ const path=r.paths[r.pathIndex];
+ r.connectedAt=r.edgeSeen=r.keep=now();r.accepted=false;r.ackBy=0;r.retryAt=0;
  try{
-   const url=new URL('/v1/room/'+r.id,duelOrigin);
+   const url=new URL('/v1/room/'+r.id,path.origin);
    url.protocol=url.protocol==='https:'?'wss:':'ws:';
-   const ws=r.socket=new WebSocket(url.href);
+   const ws=r.socket=path.http?roomMailbox(r,path.origin):new WebSocket(url.href);
    const current=()=>room===r&&ws===r.socket;
-   r.connectedAt=r.edgeSeen=r.keep=now();
-   ws.onopen=()=>{if(current())toEdge(r,{t:'join',role:r.host?'host':'guest',key:r.key})};
+   r.ackBy=now()+(path.http?5500:inChatBrowser()?2600:r.pathIndex===0?3200:4400);
+   ws.onopen=()=>{
+     if(!current())return;
+     r.opened=true;r.ackBy=now()+3800;
+     if(!toEdge(r,{t:'join',role:r.host?'host':'guest',key:r.key}))lost(r)
+   };
    ws.onmessage=e=>{
      if(!current()||typeof e.data!=='string'||e.data.length>40960)return;
      let d;try{d=JSON.parse(e.data)}catch(e){return}
      if(!d||typeof d!=='object')return;
      r.edgeSeen=now();edgeMessage(r,d)
    };
-   ws.onclose=()=>{if(current())lost(r)}
- }catch(e){failRoom('连接失败，请检查网络后重试')}
+   ws.onclose=ws.onerror=()=>{if(current())lost(r)}
+ }catch(e){lost(r)}
 }
 function roomTick(r){
  if(room!==r)return;
  const n=now();
  if((r.reconnecting||!r.live&&stage!=='invite')&&n>r.until){
-   failRoom(r.live?'重连超时，房间已关闭':'连接超时，请检查网络或让好友重新建房');return
+   failRoom(r.live?'重连超时，请切换网络后重新建房':noConnection(r));return
  }
  if(!r.socket){if(n>=r.retryAt)openEdge(r);return}
- if(r.socket.readyState===0&&n-r.connectedAt>8000){lost(r);return}
+ if(!r.accepted&&r.ackBy&&n>=r.ackBy){lost(r);return}
  if(r.upgradeBy&&n>r.upgradeBy)relay(r);
  if(n-r.edgeSeen>34000){lost(r);return}
  if(n-r.keep>20000){r.keep=n;toEdge(r,{t:'keep'})}
@@ -2980,12 +3023,24 @@ function pingPeer(r,n){
 }
 function linkRoom(host){
  if(!host&&digits.length!==8){roomNote='请输入好友发来的 8 位房间码';return}
- if(!window.WebSocket){roomNote='当前浏览器不支持联机，请更新浏览器';return}
+ const paths=roomRoutes();
+ if(!paths.length){roomNote='当前网页不支持联机，请用系统浏览器打开';return}
+ if(navigator.onLine===false){roomNote='网络已断开，联网后再试';return}
  disconnect(false);
  const r=room={host,id:host?token():digits,key:token(18),g:0,live:false,paired:false,direct:false,reconnecting:false,
-   retries:0,failures:0,until:now()+17000,lastPing:0,rtt:0,lastSeen:0,lastPos:0,otherPaused:false};
+   paths,pathIndex:0,retries:0,until:now()+22500,lastPing:0,rtt:0,lastSeen:0,lastPos:0,otherPaused:false};
  stage='linking';roomNote=host?'正在创建房间…':'正在加入房间…';
  r.timer=setInterval(()=>roomTick(r),300);openEdge(r)
+}
+function useCompatibility(){
+ const r=room;
+ if(!r||r.live||stage!=='linking')return;
+ const next=r.paths.findIndex(p=>p.http);
+ if(next<0||r.paths[r.pathIndex]?.http)return;
+ const socket=r.socket;r.socket=null;
+ try{socket?.close()}catch(e){}
+ r.pathIndex=next;r.retryAt=0;
+ roomNote='正在尝试兼容连接…';openEdge(r)
 }
 function beginRoundTrip(r,resume=false){
  if(room!==r||!r.host)return;
@@ -3017,7 +3072,7 @@ function sendLocation(force=false){
  const idle=!p.vx&&p.grounded&&!powerPlan&&p.dash<=0;
  const motion=Math.sign(p.vx)+3*(+p.grounded)+6*(+(p.dash>0))+12*(!!powerPlan);
  const changed=motion!==room.motion;
- if(!force&&(n-room.lastPos<(changed?9:room.direct?23:32)||channel?.bufferedAmount>4096))return;
+ if(!force&&(n-room.lastPos<(changed?9:room.direct?23:channel?.http?90:32)||channel?.bufferedAmount>4096))return;
  // Repeat a stop or landing briefly in case its first unordered packet is lost.
  if(idle&&!room.still)room.restSince=n;
  if(!force&&idle&&room.still&&room.restX===p.x&&room.restEnergy===p.energy&&
@@ -3178,6 +3233,116 @@ async function copyID(link=false){
  }catch(e){
    if(room===r)roomNote='长按或选中上方房间码即可复制'
  }
+}
+
+// HTTPS transport for webviews where WebSocket upgrades cannot complete.
+// Use one long poll and at most one outgoing batch at a time. Keep credentials
+// only in memory, never in the query string, diagnostics or local storage.
+function roomMailbox(r,origin){
+ const url=new URL('/v1/exchange/'+r.id,origin).href;
+ const seat={role:r.host?'host':'guest',key:r.key,sid:token(18)};
+ const inbox=[],pending=new Set();
+ let active=true,ack=0,seq=0,sending=false,flushTimer=0,joined=false;
+ const box={readyState:0,bufferedAmount:0,http:true,close,send};
+ function close(){
+   if(!active)return;
+   active=false;box.readyState=3;
+   clearTimeout(flushTimer);
+   for(const a of pending)a.abort();
+   pending.clear()
+ }
+ function fail(){
+   if(!active)return;
+   close();box.onclose?.()
+ }
+ const delay=ms=>new Promise(ok=>setTimeout(ok,ms));
+ async function request(op,extra={}){
+   const body=JSON.stringify({...seat,op,ack,...extra});
+   const retry=op==='push'||op==='poll';
+   for(let i=0;active&&i<=(retry?1:0);i++){
+     const controller=new AbortController();
+     pending.add(controller);
+     const timer=setTimeout(()=>controller.abort(),op==='poll'?11900:5200);
+     let hard=false;
+     try{
+       const res=await fetch(url,{method:'POST',mode:'cors',credentials:'omit',cache:'no-store',
+         referrerPolicy:'no-referrer',headers:{'Content-Type':'text/plain;charset=UTF-8'},body,signal:controller.signal});
+       if(!res.ok){hard=res.status>=400&&res.status<500;throw Error('unavailable')}
+       const data=await res.json();
+       if(!Array.isArray(data?.events))throw Error('bad response');
+       if(active)r.edgeSeen=now();
+       return data
+     }catch(e){
+       if(!active||hard||!retry||i)throw e
+     }finally{clearTimeout(timer);pending.delete(controller)}
+     await delay(260)
+   }
+   throw Error('closed')
+ }
+ function consume(body){
+   for(const item of body.events){
+     if(!active)return;
+     if(!Number.isSafeInteger(item.id)||item.id<=ack||!item.data)continue;
+     ack=item.id;
+     box.onmessage?.({data:JSON.stringify(item.data)})
+   }
+   if(body.closed)fail()
+ }
+ async function join(){
+   try{
+     const data=await request('join');
+     if(!active)return;
+     joined=true;box.readyState=1;consume(data);
+     while(active){
+       const started=now();
+       const data=await request('poll');
+       if(!active)return;
+       consume(data);
+       if(active&&!data.events.length&&now()-started<150)await delay(180)
+     }
+   }catch(e){fail()}
+ }
+ function send(text){
+   if(!active||!joined)throw Error('closed');
+   const msg=JSON.parse(text);
+   if(msg.t==='leave'){
+     const body=JSON.stringify({...seat,op:'leave',ack});
+     fetch(url,{method:'POST',credentials:'omit',referrerPolicy:'no-referrer',
+       headers:{'Content-Type':'text/plain;charset=UTF-8'},body,keepalive:true}).catch(()=>{});
+     return
+   }
+   const pos=msg.t==='game'&&msg.data.t==='pos';
+   if(pos){
+     const i=inbox.findIndex(x=>x.t==='game'&&x.data.t==='pos');
+     if(i!==-1)inbox.splice(i,1)
+   }
+   if(inbox.length>=80){fail();throw Error('slow transport')}
+   inbox.push(msg);box.bufferedAmount=inbox.length*160;
+   if(!sending){
+     if(!pos)clearTimeout(flushTimer);
+     if(!pos||!flushTimer)flushTimer=setTimeout(flush,pos?58:0)
+   }
+ }
+ async function flush(){
+   flushTimer=0;
+   if(sending||!active||!inbox.length)return;
+   sending=true;
+   try{
+     while(active&&inbox.length){
+       const packets=[];
+       let size=0;
+       while(inbox.length&&packets.length<24){
+         const n=JSON.stringify(inbox[0]).length;
+         if(size+n>30000&&packets.length)break;
+         size+=n;packets.push(inbox.shift())
+       }
+       box.bufferedAmount=inbox.length*160;
+       await request('push',{seq:++seq,packets})
+     }
+   }catch(e){fail()}finally{sending=false}
+ }
+ Promise.resolve().then(join);
+ return box
 }
 
 const font='"PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Heiti SC",sans-serif';
@@ -4271,8 +4436,9 @@ function renderPopup(){
         '<div class="row"><input id="digits" type="text" pattern="[0-9]*" inputmode="numeric" placeholder="8 位房间码" maxlength="8" enterkeyhint="go" autocomplete="off" aria-label="房间码">'+btn('join','加入房间','mint')+'</div><div id="notice"></div>'
      }else if(stage==='invite'){
        html+='<p>将房间码'+(isWeb?'或邀请链接':'')+'发给好友</p><output id="roomid"></output><div class="row">'+btn('copy','复制房间码',isWeb?'':'yellow')+(isWeb?btn('share','复制邀请链接','yellow'):'')+'</div><div id="notice"></div>'
-     }else html+='<div id="notice"></div>'+btn('back','取消');
-     html+='<p class="fine">直连和中继会自动测速，延迟接近时优先直连</p>'
+     }else html+='<div id="notice"></div>'+btn('compat','切换到兼容连接','mint')+btn('back','取消');
+     const tip=inChatBrowser()&&stage==='home'?'若连接失败，点右上角「…」选择在浏览器打开':'直连和中继会自动测速，延迟接近时优先直连';
+     html+='<p class="fine">'+tip+'</p>'
    }else if(id==='pause'){
      html='<h2>'+(practice?'训练暂停':'比赛暂停')+'</h2>'+btn('close','继续游戏','yellow')+
        '<div class="row">'+btn('help','操作说明')+btn('mute',muted?'音效关闭':'音效开启')+'</div><div class="row">'+btn('speed',lightMode?'流畅优先':'画质自动')+btn('vibe',shakeOn?'震感开':'震感关')+btn('full','全屏')+'</div><div class="row">'+(duel?'':btn('restart','重新开始'))+btn('exit',duel?'离开房间':'返回菜单')+'</div>'
@@ -4301,6 +4467,10 @@ function renderPopup(){
  }
  if(!id)return;
  if(id.startsWith('lobby')){
+   if(stage==='linking'&&room){
+     const button=sheet.querySelector('[data-do="compat"]');
+     if(button)button.hidden=room.paths[room.pathIndex]?.http||!room.paths.some(p=>p.http)
+   }
    setText('notice',roomNote||'无需注册，双方都能用手机或电脑玩');
    if($('digits')&&$('digits').value!==digits)$('digits').value=digits;
    if($('roomid')&&room)setText('roomid',room.id)
@@ -4324,6 +4494,7 @@ function doUI(e){
  case 'mute':toggleMute();break;
  case 'help':if(duel)duelPause('help');else{overlay='help';held.clear()}break;
  case 'create':linkRoom(true);break;
+ case 'compat':useCompatibility();break;
  case 'join':linkRoom(false);break;
  case 'copy':copyID();break;
  case 'share':copyID(true);break;

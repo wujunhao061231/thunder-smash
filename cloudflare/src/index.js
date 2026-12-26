@@ -6,26 +6,50 @@ const origins = new Set([
   'null'
 ]);
 
+const maxRequest = 48 * 1024;
+const byteLength = raw => /[^\x00-\x7f]/.test(raw) ? new TextEncoder().encode(raw).length : raw.length;
+const json = (body, status = 200) => Response.json(body, { status });
+const failed = status => json({ events: [] }, status);
+
 export default {
-  fetch(request, env) {
+  async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === '/health') {
-      return Response.json({ ok: true, version: 1 }, { headers: { 'Cache-Control': 'no-store' } });
-    }
-    const room = /^\/v1\/room\/(\d{8})$/.exec(url.pathname);
-    if (!room) {
+    const route = /^\/v1\/(room|exchange)\/(\d{8})$/.exec(url.pathname);
+    const health = url.pathname === '/health';
+    if (!route && !health) {
       if (env.ASSETS && !url.pathname.startsWith('/v1/')) return env.ASSETS.fetch(request);
       return new Response('Not found', { status: 404 });
     }
-    if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return new Response('WebSocket required', { status: 426 });
-    }
     const origin = request.headers.get('Origin');
-    if (!origins.has(origin) && origin !== url.origin &&
-        !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/.test(origin)) {
-      return new Response('Forbidden', { status: 403 });
+    const allowed = origins.has(origin) || origin === url.origin ||
+      /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/.test(origin);
+    const headers = { 'Cache-Control': 'no-store', 'Vary': 'Origin' };
+    if (allowed) headers['Access-Control-Allow-Origin'] = origin;
+    if (!allowed && (!health || request.method === 'OPTIONS')) {
+      return new Response('Forbidden', { status: 403, headers });
     }
-    return env.ROOMS.getByName(room[1]).fetch(request);
+    if (route?.[1] === 'room') {
+      if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+        return new Response('WebSocket required', { status: 426 });
+      }
+      return env.ROOMS.getByName(route[2]).fetch(request);
+    }
+    if (request.method === 'OPTIONS') {
+      headers['Access-Control-Allow-Methods'] = health ? 'GET, OPTIONS' : 'POST, OPTIONS';
+      headers['Access-Control-Allow-Headers'] = 'Content-Type';
+      return new Response(null, { status: 204, headers });
+    }
+    if (health) return Response.json({ ok: true, version: 1 }, { headers });
+    if (request.method !== 'POST') return new Response(null, { status: 405, headers });
+    if (!/^text\/plain(?:\s*;[^,]*)?$/i.test(request.headers.get('Content-Type') || '')) {
+      return new Response(null, { status: 415, headers });
+    }
+    if (Number(request.headers.get('Content-Length')) > maxRequest) {
+      return new Response(null, { status: 413, headers });
+    }
+    const result = await env.ROOMS.getByName(route[2]).fetch(request);
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    return new Response(result.body, { status: result.status, headers });
   }
 };
 
@@ -81,12 +105,96 @@ const other = role => role === 'host' ? 'guest' : 'host';
 const grace = 40000;
 const maxFrame = 20480;
 
+// Also enforce the limit on chunked requests without a Content-Length.
+async function readExchange(request) {
+  if (!request.body) return null;
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let raw = '', bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxRequest) {
+        reader.cancel().catch(() => {});
+        return null;
+      }
+      raw += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(raw + decoder.decode());
+  } catch { return null; }
+}
+
+const credential = v => typeof v === 'string' && /^\d{18}$/.test(v);
+const position = d => d.t === 'game' && d.data?.t === 'pos';
+
+// A polling peer has exactly the same seat and packet rules as a socket.
+// Only replace a pose that has never been returned to the client.
+class Mailbox {
+  constructor(sid) {
+    this.sid = sid;
+    this.queue = [];
+    this.id = this.sent = this.seq = this.bytes = 0;
+  }
+
+  enqueue(data) {
+    const tail = this.queue.at(-1);
+    const size = byteLength(JSON.stringify(data)) + 36;
+    if (tail && tail.id > this.sent && position(data) && position(tail.data)) {
+      this.bytes -= tail.size;
+      this.queue.pop();
+      this.id--;
+    }
+    if (this.queue.length >= 128 || this.bytes + size > 131072) throw new Error('Backlog');
+    this.bytes += size;
+    this.queue.push({ id: ++this.id, data, size });
+    this.wake?.();
+  }
+
+  acknowledge(ack) {
+    while (this.queue.length && this.queue[0].id <= ack) this.bytes -= this.queue.shift().size;
+  }
+
+  async poll() {
+    this.wake?.();
+    if (!this.queue.length && !this.closed) {
+      await new Promise(resolve => {
+        const timer = setTimeout(() => done(), 8000);
+        const done = this.wake = () => {
+          clearTimeout(timer);
+          this.wake = null;
+          resolve();
+        };
+      });
+    }
+    return this.read();
+  }
+
+  read() {
+    const events = [];
+    let size = 0;
+    for (const item of this.queue) {
+      if (events.length >= 48 || size + item.size > maxRequest) break;
+      size += item.size;
+      this.sent = item.id;
+      events.push({ id: item.id, data: item.data });
+    }
+    return json(this.closed ? { events, closed: true } : { events });
+  }
+}
+
 export class MatchRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.links = new Map();
-    // Both sockets carry the room membership through hibernation. Nothing
-    // is stored in the database and no game or signaling data is retained.
+    this.retired = new Map();
+    this.budget = 300;
+    this.budgetAt = Date.now();
+    this.joinBudget = 24;
+    this.joinAt = Date.now();
+    // Socket attachments carry membership through hibernation. HTTP
+    // delivery queues only exist in memory. No room data is written to disk.
     for (const ws of ctx.getWebSockets()) {
       const state = ws.deserializeAttachment();
       if (state && !state.closed) this.track(ws, state);
@@ -106,7 +214,7 @@ export class MatchRoom extends DurableObject {
   arm(m) {
     clearTimeout(m.timer);
     const { role, key, peerKey, until } = m;
-    m.ws.serializeAttachment({ role, key, peerKey, until });
+    if (!(m.ws instanceof Mailbox)) m.ws.serializeAttachment({ role, key, peerKey, until });
     // Only an incomplete handshake or a disconnected pair needs a timer.
     if (until) m.timer = setTimeout(() => {
       if (m.until === until) this.expire(m);
@@ -120,7 +228,99 @@ export class MatchRoom extends DurableObject {
     this.close(m);
   }
 
-  fetch() {
+  // HTTP seats are transient. A timer keeps the object awake while one
+  // exists. Pure WebSocket games can still hibernate between messages.
+  touch(box) {
+    clearTimeout(box.idle);
+    box.idle = setTimeout(() => this.drop(box), 25000);
+  }
+
+  retire(m) {
+    const box = m.ws;
+    clearTimeout(box.idle);
+    box.closed = true;
+    box.wake?.();
+    if (!m.role) return;
+    // Block delayed join retries from taking back a replacement connection.
+    // A departing opponent's final notice survives a gap between polls.
+    const last = box.queue.at(-1);
+    const record = { key: m.key, role: m.role, left: last?.data.t === 'left' ? last.id : 0 };
+    const sid = box.sid;
+    this.retired.set(sid, record);
+    if (this.retired.size > 32) this.retired.delete(this.retired.keys().next().value);
+    setTimeout(() => {
+      if (this.retired.get(sid) === record) this.retired.delete(sid);
+    }, grace);
+  }
+
+  async exchange(request) {
+    const now = Date.now();
+    this.budget = Math.min(300, this.budget + (now - this.budgetAt) * .2);
+    this.budgetAt = now;
+    if (this.budget < 1) return failed(429);
+    this.budget--;
+    const body = await readExchange(request);
+    if (!isObject(body)) return failed(400);
+    const { op, role, key, sid, ack = 0, seq, packets } = body;
+    if (!['host','guest'].includes(role) || !credential(key) || !credential(sid) ||
+        !Number.isSafeInteger(ack) || ack < 0) return failed(400);
+    const ended = this.retired.get(sid);
+    if (ended) {
+      if (op === 'poll' && ended.key === key && ended.role === role && ended.left > ack) {
+        return json({ events: [{ id: ended.left, data: { t: 'left' } }], closed: true });
+      }
+      return failed(410);
+    }
+    const m = this[role], box = m?.ws;
+    const valid = box instanceof Mailbox && box.sid === sid && m.key === key;
+    if (op === 'join') {
+      const at = Date.now();
+      this.joinBudget = Math.min(24, this.joinBudget + (at - this.joinAt) * .004);
+      this.joinAt = at;
+      if (this.joinBudget < 1) return failed(429);
+      this.joinBudget--;
+      if (valid) {
+        this.touch(box);
+        return box.read();
+      }
+      if (box?.sid === sid || this[other(role)]?.ws.sid === sid) return failed(410);
+      const fresh = new Mailbox(sid);
+      this.track(fresh, { role: '', key: '', peerKey: '', until: at + 8000 });
+      this.webSocketMessage(fresh, JSON.stringify({ t: 'join', role, key }));
+      if (!fresh.closed) this.touch(fresh);
+      return fresh.read();
+    }
+    if (!valid) return failed(410);
+    if (op === 'leave') {
+      this.drop(box, true);
+      return json({ events: [], closed: true });
+    }
+    if (ack > box.sent) return failed(409);
+    if (op === 'poll') {
+      this.touch(box);
+      box.acknowledge(ack);
+      return box.poll();
+    }
+    if (op !== 'push' || !Number.isSafeInteger(seq) || seq < 1 ||
+        !Array.isArray(packets) || !packets.length || packets.length > 24 || !packets.every(isObject)) return failed(400);
+    if (seq > box.seq + 1) return failed(409);
+    this.touch(box);
+    box.acknowledge(ack);
+    if (seq === box.seq + 1) {
+      let frames;
+      try { frames = packets.map(packet => JSON.stringify(packet)); }
+      catch { return failed(400); }
+      box.seq = seq;
+      for (const raw of frames) {
+        this.webSocketMessage(box, raw);
+        if (box.closed) return box.read();
+      }
+    }
+    return json({ events: [] });
+  }
+
+  fetch(request) {
+    if (request.method === 'POST') return this.exchange(request);
     if (this.links.size >= 12) return new Response('Busy', { status: 429 });
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
@@ -129,7 +329,7 @@ export class MatchRoom extends DurableObject {
   }
 
   send(m, packet) {
-    try { m.ws.send(JSON.stringify(packet)); }
+    try { if (m.ws instanceof Mailbox) m.ws.enqueue(packet); else m.ws.send(JSON.stringify(packet)); }
     catch { this.drop(m.ws); }
   }
 
@@ -137,6 +337,7 @@ export class MatchRoom extends DurableObject {
     clearTimeout(m.timer);
     this.links.delete(m.ws);
     if (m.role && this[m.role] === m) delete this[m.role];
+    if (m.ws instanceof Mailbox) return this.retire(m);
     try { m.ws.serializeAttachment({ closed: true }); } catch {}
     try { m.ws.close(code); } catch {}
   }
@@ -182,7 +383,8 @@ export class MatchRoom extends DurableObject {
     if (!m) return;
     const now = Date.now();
     if (m.until && now >= m.until) return this.expire(m);
-    if (typeof raw !== 'string' || raw.length > (m.role ? maxFrame : 160)) return this.reject(m, 'invalid');
+    const cap = m.role ? maxFrame : 160;
+    if (typeof raw !== 'string' || raw.length > cap || byteLength(raw) > cap) return this.reject(m, 'invalid');
     // A small burst budget accommodates ICE gathering alongside ~30 Hz poses.
     m.tokens = Math.min(120, m.tokens + (now - m.last) * .072) - Math.ceil(raw.length / 768);
     m.last = now;
