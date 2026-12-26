@@ -2545,7 +2545,14 @@ function nextPoint(){
 }
 function stepBird(dt){
  const b=bird;if(!b||b.stopped)return;
- if(duel&&!b.side&&b.awaited){b.awaited+=dt;if(b.awaited>3.5)lost(room);return}
+ if(duel&&!b.side&&b.awaited){
+   b.awaited+=dt;
+   // A broken reliable stream can still be receiving pose updates. Give
+   // a replay enough time to finish the rally before reconnecting.
+   if(room.direct&&b.awaited>clamp(.15+room.rtt*.0012,.32,.8))relay(room);
+   if(b.awaited>3.5)lost(room);
+   return
+ }
  const before=b.t;
  b.t=duel&&!b.side?outgoingTime(b,dt):before+dt;
  const {x,y}=sample(b,b.t);
@@ -3011,7 +3018,10 @@ function sendLocation(force=false){
  const motion=Math.sign(p.vx)+3*(+p.grounded)+6*(+(p.dash>0))+12*(!!powerPlan);
  const changed=motion!==room.motion;
  if(!force&&(n-room.lastPos<(changed?9:room.direct?23:32)||channel?.bufferedAmount>4096))return;
- if(!force&&idle&&room.still&&room.restX===p.x&&room.restEnergy===p.energy&&n-room.lastPos<500)return;
+ // Repeat a stop or landing briefly in case its first unordered packet is lost.
+ if(idle&&!room.still)room.restSince=n;
+ if(!force&&idle&&room.still&&room.restX===p.x&&room.restEnergy===p.energy&&
+    n-room.lastPos<500&&(!room.direct||!room.smart||n-room.restSince>110))return;
  room.lastPos=n;room.still=idle;room.motion=motion;room.restX=p.x;room.restEnergy=p.energy;
  const pos={pt:score[0]+score[1],x:round(p.x),y:round(p.y),vx:round(p.vx),vy:round(p.vy),e:p.energy,d:p.dash>0,w:powerPlan?Math.max(0,p.swing):-1};
  if(room.smart){pos.q=++room.txPose;pos.n=rally}
